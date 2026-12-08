@@ -3,6 +3,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use size::Size;
 
+use crate::modules::flow::expr::FlowExpr;
 use crate::modules::storage::data_store::BANDWIDTH_MINUTE_RING_SIZE;
 
 /// `speed` 条件省略窗口参数时的默认分钟数。
@@ -414,7 +415,7 @@ impl std::fmt::Display for BandwidthRate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FlowCond {
     CnIp(bool),
     IpVersion(u8), // 4 for IPv4, 6 for IPv6
@@ -959,6 +960,11 @@ pub struct FlowItem {
     pub r#use: Vec<FlowUse>,
     #[serde(default)]
     pub rules: Vec<FlowCond>,
+    /// 复杂条件表达式；与 `rules`、`mode` 互斥，命中判定不再看它们。
+    ///
+    /// 叶子复用 [`FlowCond`] 的原生写法，表达式只提供 `!`、`&&`、`||` 与括号的组合能力。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<FlowExpr>,
     /// 本项贡献的节点属于哪一层，数字越小越优先。
     ///
     /// 选点先在最优先的层内做加权随机，只有该层内所有节点都不可用时才降到下一层。缺省 0，

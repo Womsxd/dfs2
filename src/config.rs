@@ -869,7 +869,8 @@ impl AppConfig {
         errors
     }
 
-    /// 展开所有资源 `flow` 中的 `insert` 片段引用（严格单层，禁止嵌套或与 `rules`/`use`/`mode` 混用）。
+    /// 展开所有资源 `flow` 中的 `insert` 片段引用（严格单层，禁止嵌套或与 `rules`/`use`/`mode`/`expr` 混用），
+    /// 并校验 `expr` 与 `rules`/`mode` 互斥。
     pub fn expand_flow_inserts(&mut self) -> Result<(), String> {
         let mut snippet_names: Vec<&String> = self.flows.keys().collect();
         snippet_names.sort_unstable();
@@ -890,6 +891,20 @@ impl AppConfig {
             let Some(resource) = self.resources.get_mut(&resource_id) else {
                 continue;
             };
+
+            for item in &resource.flow {
+                if item.expr.is_some() && !item.rules.is_empty() {
+                    return Err(format!(
+                        "resources.{resource_id}.flow: 'expr' cannot be combined with 'rules'; use one or the other"
+                    ));
+                }
+                if item.expr.is_some() && item.mode != crate::modules::flow::FlowMode::default() {
+                    return Err(format!(
+                        "resources.{resource_id}.flow: 'expr' cannot be combined with 'mode', which only applies to 'rules'"
+                    ));
+                }
+            }
+
             if !resource.flow.iter().any(|item| item.insert.is_some()) {
                 continue;
             }
@@ -899,10 +914,11 @@ impl AppConfig {
                 if let Some(ref target_name) = item.insert {
                     if !item.rules.is_empty()
                         || !item.r#use.is_empty()
+                        || item.expr.is_some()
                         || item.mode != crate::modules::flow::FlowMode::default()
                     {
                         return Err(format!(
-                            "resources.{resource_id}.flow: 'insert' ('{target_name}') cannot be combined with 'rules', 'use', or 'mode'"
+                            "resources.{resource_id}.flow: 'insert' ('{target_name}') cannot be combined with 'rules', 'use', 'expr', or 'mode'"
                         ));
                     }
                     let Some(snippet) = self.flows.get(target_name) else {
@@ -950,14 +966,24 @@ impl AppConfig {
     }
 
     /// flow 条件（`speed`、`server_bw_daily`、`server_bw_minutes`）中指向未定义节点的引用。
+    ///
+    /// 覆盖 `rules` 与 `expr` 两种写法：表达式叶子同样是条件，漏掉它会让表达式里的节点名拼写错误
+    /// 在部署前无法被发现。
     pub fn undefined_flow_cond_server_refs(&self) -> Vec<(String, String)> {
         let mut refs: Vec<(String, String)> = self
             .resources
             .iter()
             .flat_map(|(resource_id, resource)| {
                 resource.flow.iter().flat_map(move |item| {
-                    item.rules.iter().filter_map(move |cond| {
-                        let id = cond.referenced_server_id()?;
+                    let ids = item
+                        .rules
+                        .iter()
+                        .filter_map(|cond| cond.referenced_server_id());
+                    let expr_ids = item
+                        .expr
+                        .iter()
+                        .flat_map(|expr| expr.referenced_server_ids());
+                    ids.chain(expr_ids).filter_map(move |id| {
                         if !self.servers.contains_key(id) {
                             Some((resource_id.clone(), id.to_string()))
                         } else {
@@ -1854,6 +1880,81 @@ resources:
                 .expand_flow_inserts()
                 .unwrap_err()
                 .contains("cannot be combined")
+        );
+    }
+
+    // ---- flow 表达式（expr）----
+
+    fn expr_config(extra: &str) -> AppConfig {
+        let yaml = format!(
+            r#"
+servers: {{}}
+plugins: {{}}
+resources:
+  app:
+    versions: {{}}
+    tries: []
+    server: []
+    flow:
+{extra}
+"#
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn flow_expr_parses_and_is_mutually_exclusive_with_rules_and_mode() {
+        let mut ok = expr_config(
+            r#"      - expr: "cnip true && (size > 1MB || !geoip 电信)"
+        use: ["clear"]"#,
+        );
+        ok.expand_flow_inserts().unwrap();
+        assert!(ok.resources["app"].flow[0].expr.is_some());
+
+        let mut with_rules = expr_config(
+            r#"      - expr: "cnip true"
+        rules: ["size > 1MB"]"#,
+        );
+        assert!(
+            with_rules
+                .expand_flow_inserts()
+                .unwrap_err()
+                .contains("cannot be combined with 'rules'")
+        );
+
+        let mut with_mode = expr_config(
+            r#"      - expr: "cnip true"
+        mode: and"#,
+        );
+        assert!(
+            with_mode
+                .expand_flow_inserts()
+                .unwrap_err()
+                .contains("cannot be combined with 'mode'")
+        );
+
+        let mut with_insert = expr_config(
+            r#"      - insert: missing
+        expr: "cnip true""#,
+        );
+        assert!(
+            with_insert
+                .expand_flow_inserts()
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+    }
+
+    #[test]
+    fn flow_expr_server_references_are_reported_when_undefined() {
+        let mut config = expr_config(
+            r#"      - expr: "speed ghost_speed 5 > 80Mbps && cnip true"
+        use: ["clear"]"#,
+        );
+        config.expand_flow_inserts().unwrap();
+        assert_eq!(
+            config.undefined_flow_cond_server_refs(),
+            vec![("app".to_string(), "ghost_speed".to_string())]
         );
     }
 

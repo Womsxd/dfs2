@@ -850,6 +850,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -891,6 +892,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -932,6 +934,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![
                 crate::modules::flow::config::FlowUse::Server {
@@ -976,6 +979,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -1015,6 +1019,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -1060,6 +1065,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -1105,6 +1111,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -1150,6 +1157,7 @@ pub fn create_default_test_config() -> AppConfig {
         flow: vec![crate::modules::flow::config::FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: crate::modules::flow::config::FlowMode::AND,
             r#use: vec![crate::modules::flow::config::FlowUse::Server {
                 id: "test_server_1".to_string(),

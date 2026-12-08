@@ -855,6 +855,7 @@ mod tests {
         let flow = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "origin".to_string(),
@@ -1090,6 +1091,7 @@ mod tests {
         let flow = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "origin".to_string(),

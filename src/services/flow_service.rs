@@ -10,8 +10,8 @@ use crate::{
         extent_map::ExtentMapStore,
         external::geolocation,
         flow::{
-            FlowComp, FlowCond, FlowItem, FlowMode, FlowUse, ResourcePattern, SpeedTarget,
-            WeightDelta, schedule_override,
+            FlowComp, FlowCond, FlowExpr, FlowItem, FlowMode, FlowUse, ResourcePattern,
+            SpeedTarget, WeightDelta, schedule_override,
         },
         network::capabilities,
         qjs::JsRunner,
@@ -304,8 +304,10 @@ impl FlowService {
             return Ok(ItemControl::Proceed);
         }
 
-        // 评估规则
-        let should_exec = if !item.rules.is_empty() {
+        // 评估规则。`expr` 与 `rules`/`mode` 互斥，配置加载期已校验；两者都缺省时恒为真。
+        let should_exec = if let Some(expr) = &item.expr {
+            self.evaluate_expr(expr, target, context).await?
+        } else if !item.rules.is_empty() {
             self.evaluate_flow_rules(&item.rules, &item.mode, target, context)
                 .await?
         } else {
@@ -668,6 +670,38 @@ impl FlowService {
                 Ok(false)
             }
         }
+    }
+
+    /// 评估条件表达式。`&&`/`||` 逐项短路，叶子交回 [`Self::evaluate_condition`]，
+    /// 因此"信息缺失为 false、`!` 会翻转它"的语义与 `not` 条件完全一致。
+    fn evaluate_expr<'a>(
+        &'a self,
+        expr: &'a FlowExpr,
+        target: &'a FlowTarget,
+        context: &'a FlowContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DfsResult<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            match expr {
+                FlowExpr::Cond(cond) => self.evaluate_condition(cond, target, context).await,
+                FlowExpr::Not(inner) => Ok(!self.evaluate_expr(inner, target, context).await?),
+                FlowExpr::And(items) => {
+                    for item in items {
+                        if !self.evaluate_expr(item, target, context).await? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                FlowExpr::Or(items) => {
+                    for item in items {
+                        if self.evaluate_expr(item, target, context).await? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+            }
+        })
     }
 
     /// 评估单个条件
@@ -1798,6 +1832,93 @@ mod tests {
         println!("✅ All rule combination tests passed");
     }
 
+    /// 表达式求值走与 `rules` 相同的叶子，`&&`/`||` 短路，优先级与括号由解析器负责。
+    #[tokio::test]
+    async fn expression_evaluation_matches_boolean_algebra() {
+        let service = create_test_flow_service().await;
+        let (mut target, mut context, _options) = create_test_context();
+
+        context.client_ip = Some("192.168.1.100".parse().unwrap()); // IPv4
+        target.file_size = Some(2 * 1024 * 1024); // 2MB
+
+        let eval = |text: &str| {
+            let expr: FlowExpr = text.parse().expect("expression parses");
+            let service = service.clone();
+            let target = target.clone();
+            let context = context.clone();
+            async move {
+                service
+                    .evaluate_expr(&expr, &target, &context)
+                    .await
+                    .expect("expression evaluates")
+            }
+        };
+
+        assert!(eval("ipversion 4 && size > 1MB").await);
+        assert!(!eval("ipversion 6 && size > 1MB").await);
+        assert!(eval("ipversion 6 || size > 1MB").await);
+        assert!(!eval("ipversion 6 || size > 10MB").await);
+
+        // 优先级：&& 比 || 紧，所以这串等价于 (false && true) || true
+        assert!(eval("ipversion 6 && size > 1MB || size <= 3MB").await);
+        // 括号改变结合方式
+        assert!(!eval("ipversion 6 && (size > 1MB || size <= 3MB)").await);
+
+        assert!(eval("!(ipversion 6 || size > 10MB)").await);
+        assert!(!eval("!(ipversion 4 && size > 1MB)").await);
+
+        // 叶子内部的 != 不被当作取反
+        assert!(eval("size != 10MB").await);
+        assert!(!eval("!size != 10MB").await);
+    }
+
+    /// `expr` 与 `rules` 互斥后，`expr` 存在时命中判定只看表达式。
+    #[tokio::test]
+    async fn expr_takes_precedence_over_rules_for_hit_detection() {
+        let service = create_test_flow_service().await;
+        let (mut target, context, options) = create_test_context();
+        target.file_size = Some(2 * 1024 * 1024);
+
+        let item = FlowItem {
+            insert: None,
+            rules: vec!["size > 100MB".parse().unwrap()],
+            mode: FlowMode::AND,
+            expr: Some("size > 1MB".parse().unwrap()),
+            r#use: vec![FlowUse::Server {
+                id: "test_server_1".to_string(),
+                weight: 10,
+            }],
+            tier: 0,
+        };
+
+        let mut pool = Vec::new();
+        let mut plugin_server_mapping = HashMap::new();
+        let mut selection: Option<Poolized> = None;
+        let mut tier_mapping: HashMap<String, u32> = HashMap::new();
+
+        service
+            .execute_flow_item(
+                &mut pool,
+                &item,
+                &target,
+                &context,
+                &options,
+                None,
+                &mut plugin_server_mapping,
+                &FlowPenalties::default(),
+                &mut selection,
+                &mut tier_mapping,
+            )
+            .await
+            .expect("flow item executes");
+
+        assert_eq!(
+            pool.len(),
+            1,
+            "expr 命中时 use 才执行；rules 的 size > 100MB 不应参与判定"
+        );
+    }
+
     #[tokio::test]
     async fn test_weighted_random_selection() {
         let service = create_test_flow_service().await;
@@ -2670,6 +2791,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_server".to_string(),
@@ -2852,6 +2974,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_server".to_string(),
@@ -2899,6 +3022,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_server".to_string(),
@@ -2949,6 +3073,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "normal_server".to_string(),
@@ -2999,6 +3124,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -3089,6 +3215,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -3148,6 +3275,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "unknown_server".to_string(),
@@ -3197,6 +3325,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -3255,6 +3384,7 @@ mod tests {
             let item = FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "normal_server".to_string(),
@@ -3297,6 +3427,7 @@ mod tests {
             let item = FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![
                     FlowUse::Server {
@@ -3352,6 +3483,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![FlowCond::CnIp(true)],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Break],
             tier: 0,
@@ -3402,6 +3534,7 @@ mod tests {
         let item = FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -3718,6 +3851,7 @@ mod tests {
             flow: vec![FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "h3_pinned".to_string(),
@@ -3754,6 +3888,7 @@ mod tests {
             flow: vec![FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![
                     FlowUse::Server {
@@ -3885,6 +4020,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "tier_primary".to_string(),
@@ -3895,6 +4031,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "tier_backup".to_string(),
@@ -3947,6 +4084,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![
                     FlowUse::Server {
@@ -3960,6 +4098,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "tier_secondary".to_string(),
@@ -3970,6 +4109,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "tier_backup".to_string(),
@@ -4279,6 +4419,7 @@ mod tests {
         let flow_items = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_pinned".to_string(),
@@ -4347,6 +4488,7 @@ mod tests {
         let flow_items = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -4457,6 +4599,7 @@ mod tests {
         vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "test_server_1".to_string(),
@@ -4733,6 +4876,7 @@ mod tests {
             let item = FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: cmds.iter().map(|c| c.parse().unwrap()).collect(),
                 tier,
@@ -4778,6 +4922,7 @@ mod tests {
             let item = FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use,
                 tier,
@@ -4816,6 +4961,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![
                     "server tier_primary 8".parse().unwrap(),
@@ -4826,6 +4972,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec!["server tier_primary 0".parse().unwrap()],
                 tier: 0,
@@ -4861,6 +5008,7 @@ mod tests {
         vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![
                 FlowUse::Server {
@@ -4955,6 +5103,7 @@ mod tests {
         let item = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_server".to_string(),
@@ -5120,6 +5269,7 @@ mod tests {
             flow.push(FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: tier0,
                 tier: 0,
@@ -5129,6 +5279,7 @@ mod tests {
             flow.push(FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: tier1,
                 tier: 1,
@@ -5345,6 +5496,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "bad_map".to_string(),
@@ -5355,6 +5507,7 @@ mod tests {
             FlowItem {
                 insert: None,
                 rules: vec![],
+                expr: None,
                 mode: FlowMode::AND,
                 r#use: vec![FlowUse::Server {
                     id: "good_map".to_string(),
@@ -5474,6 +5627,7 @@ mod tests {
         let h3_flow = vec![FlowItem {
             insert: None,
             rules: vec![],
+            expr: None,
             mode: FlowMode::AND,
             r#use: vec![FlowUse::Server {
                 id: "h3_map".to_string(),

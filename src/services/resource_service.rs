@@ -389,6 +389,7 @@ mod tests {
                 insert: None,
                 mode: crate::modules::flow::FlowMode::AND,
                 rules: vec![],
+                expr: None,
                 r#use: vec![
                     "server base_srv 10".parse().unwrap(),
                     "server boost_srv +20".parse().unwrap(),

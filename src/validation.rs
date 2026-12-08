@@ -891,6 +891,7 @@ resources:
                 "speed ghost_speed > 80Mbps".parse().unwrap(),
                 "not server_bw_minutes ghost_bw 5 > 1GB".parse().unwrap(),
             ],
+            expr: None,
             r#use: vec![],
             tier: 0,
         }];
